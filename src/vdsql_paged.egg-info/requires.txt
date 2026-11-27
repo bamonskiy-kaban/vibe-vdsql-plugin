@@ -1,0 +1,4 @@
+visidata<3.6,>=3.3
+ibis-framework[duckdb]<13,>=11
+duckdb<2,>=1.4
+sqlglot
