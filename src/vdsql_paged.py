@@ -2,14 +2,17 @@
 
 from contextlib import contextmanager
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import reduce
+import json
 from operator import and_, or_
 
 import ibis
 import sqlglot
-from visidata import Path, UNLOADED, vd
+from ibis.expr import datatypes as dt
+from visidata import Path, UNLOADED, getitemdef, vd
 from visidata.apps.vdsql import IbisColumn, IbisTableIndexSheet, IbisTableSheet, dtype_to_vdtype
+from visidata.features.expand_cols import ExpandedColumn, _createExpandedColumns
 from visidata.sort import edit_ordering
 
 vd.option("db_page_size", 0, "DuckDB rows per page (0 uses ibis_limit or 500)")
@@ -27,8 +30,27 @@ class Page:
 
 
 @dataclass(frozen=True)
+class NestedField:
+    root: str
+    path: tuple
+    sort_cast: str = field(compare=False)
+
+    def extract(self, relation):
+        value = relation[self.root]
+        for key in self.path:
+            dtype = value.type()
+            if dtype.is_json() and isinstance(key, str):
+                value = value["$." + json.dumps(key, ensure_ascii=False)]
+            elif dtype.is_map():
+                value = value.get(key)
+            else:
+                value = value[key]
+        return value
+
+
+@dataclass(frozen=True)
 class Search:
-    columns: tuple[str, ...]
+    columns: tuple[str | NestedField, ...]
     pattern: str
     backward: bool
 
@@ -44,27 +66,66 @@ def _quote(name):
     return '"' + name.replace('"', '""') + '"'
 
 
-def _order_query(relation, order, keys, columns=None):
+@ibis.udf.scalar.builtin(name="json_extract_string")
+def _json_text(value: dt.JSON, path: str) -> str:
+    """Use DuckDB's unquoted text conversion for a JSON value."""
+
+
+def _field_ref(column):
+    if isinstance(column, DuckDBExpandedColumn):
+        return column.db_field
+    return getattr(column, "ibis_name", None)
+
+
+def _field_root(ref):
+    return ref.root if isinstance(ref, NestedField) else ref
+
+
+def _search_text(relation, ref):
+    if isinstance(ref, NestedField):
+        value = ref.extract(relation)
+        if value.type().is_json():
+            return _json_text(value, "$")
+    else:
+        value = relation[ref]
+    return value.try_cast("string")
+
+
+def _sort_value(relation, ref):
+    if not isinstance(ref, NestedField):
+        return relation[ref]
+    value = ref.extract(relation)
+    if not value.type().is_json():
+        return value
+    if ref.sort_cast == "string":
+        return _json_text(value, "$")
+    return value.try_cast(ref.sort_cast)
+
+
+def _order_query(relation, order, keys):
     if not order and not keys:
         return relation
-    terms = [
-        relation[name].desc(nulls_first=False) if descending
-        else relation[name].asc(nulls_first=False)
-        for name, descending in order
-    ]
-    ordered_names = {name for name, _ in order}
-    terms.extend(relation[name].asc(nulls_first=False) for name in keys if name not in ordered_names)
+    position = None
     if not keys:
-        # Rows that differ get a consistent tie-breaker even on views without a
-        # primary key. User-supplied unique keys also avoid hashing wide rows.
-        fields = {name: relation[name] for name in (columns or relation.columns)}
-        terms.append(ibis.struct(fields).hash().asc())
-    return relation.order_by(terms)
+        # A row's position in a stable input stream keeps tied rows on the
+        # same pages without comparing or hashing the rest of their columns.
+        position = _internal_name(relation.columns, "__vd_input_pos")
+        relation = relation.mutate(**{position: ibis.row_number().over()})
+    terms = []
+    for ref, descending in order:
+        value = _sort_value(relation, ref)
+        terms.append(value.desc(nulls_first=False) if descending else value.asc(nulls_first=False))
+    ordered_names = {ref for ref, _ in order}
+    terms.extend(relation[name].asc(nulls_first=False) for name in keys if name not in ordered_names)
+    if position is not None:
+        terms.append(relation[position].asc())
+    result = relation.order_by(terms)
+    return result if position is None else result.drop(position)
 
 
 def _regex_predicate(relation, names, pattern):
     return reduce(or_, [
-        relation[name].try_cast("string").re_search(pattern).fill_null(False)
+        _search_text(relation, name).re_search(pattern).fill_null(False)
         for name in names
     ])
 
@@ -74,7 +135,7 @@ def _read_page(con, relation, order, keys, selection, size, offset):
     if selection is not None:
         name = _internal_name(relation.columns, "__vd_selected")
         query = relation.mutate(**{name: selection})
-    query = _order_query(query, order, keys, relation.columns)
+    query = _order_query(query, order, keys)
     sql = con.compile(query.limit(size + 1, offset=offset), limit=None)
     rows = con.raw_sql(sql).fetchall()
     return Page(rows[:size], size, offset, len(rows) > size)
@@ -88,12 +149,16 @@ def _count(con, relation):
 def _matching_positions(con, ordered, search, origin, backward):
     # Rank the entire ordered relation BEFORE filtering. The positions point
     # into the original sheet and are also valid offsets for the page query.
-    sql = con.compile(ordered, limit=None)
-    rank = _quote(_internal_name(ordered.columns, "__vd_pos"))
-    columns = ", ".join(_quote(name) for name in search.columns)
+    aliases = tuple(f"__vd_search_{index}" for index in range(len(search.columns)))
+    projection = ordered.select(
+        _search_text(ordered, ref).name(alias) for alias, ref in zip(aliases, search.columns)
+    )
+    sql = con.compile(projection, limit=None)
+    rank = _quote("__vd_pos")
+    columns = ", ".join(_quote(alias) for alias in aliases)
     tests = " ".join(
-        f"WHEN regexp_matches(try_cast({_quote(name)} AS VARCHAR), ?) THEN {index}"
-        for index, name in enumerate(search.columns)
+        f"WHEN regexp_matches({_quote(alias)}, ?) THEN {index}"
+        for index, alias in enumerate(aliases)
     )
     wrap = ">=" if backward else "<="
     direction = "DESC" if backward else "ASC"
@@ -124,6 +189,99 @@ def _snapshot(con):
         yield
     finally:
         con.raw_sql("ROLLBACK")
+
+
+def _compact_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _apply_converter(converter, value):
+    return converter(value) if converter is not None and value is not None else value
+
+
+def _json_converter(dtype, convert_json):
+    """Selectively convert JSON leaves, preserving DuckDB's native containers."""
+    if dtype.is_json():
+        return convert_json
+    if dtype.is_struct():
+        converters = {name: _json_converter(item, convert_json) for name, item in dtype.fields.items()}
+        if any(converters.values()):
+            return lambda value: {name: _apply_converter(converters[name], field) for name, field in value.items()}
+    if dtype.is_array():
+        convert = _json_converter(dtype.value_type, convert_json)
+        if convert is not None:
+            return lambda value: [_apply_converter(convert, item) for item in value]
+    if dtype.is_map():
+        convert = _json_converter(dtype.value_type, convert_json)
+        if convert is not None:
+            return lambda value: {key: _apply_converter(convert, item) for key, item in value.items()}
+    return None
+
+
+def _expand_nested(column, rows):
+    values = [column.getValue(row) for row in rows if row is not None]
+    containers = [value for value in values if isinstance(value, (dict, list, tuple))]
+    if not containers:
+        return []
+    first = containers[0]
+    same_shape = [value for value in containers if isinstance(value, dict) == isinstance(first, dict)]
+    templates = _createExpandedColumns(first, column, same_shape)
+
+    ref = _field_ref(column)
+    parent_path = ref.path if isinstance(ref, NestedField) else ()
+    index = column.sheet.columns.index(column)
+    new_columns = []
+    for template in templates:
+        sort_cast = {bool: "boolean", int: "int64", float: "float64"}.get(template.type, "string")
+        child = DuckDBExpandedColumn(
+            template.name, type=template.type, origCol=column, expr=template.expr,
+            db_field=NestedField(_field_root(ref), parent_path + (template.expr,), sort_cast),
+        )
+        new_columns.append(child)
+    for offset, child in enumerate(new_columns, start=1):
+        column.sheet.addColumn(child, index=index + offset)
+    if new_columns:
+        column.hide()
+    return new_columns
+
+
+class DuckDBColumn(IbisColumn):
+    def calcValue(self, row):
+        return _apply_converter(self.decode_json, super().calcValue(row))
+
+    def literal_value(self, row):
+        return super().calcValue(row)
+
+    def expand(self, rows):
+        return _expand_nested(self, rows)
+
+
+class DuckDBExpandedColumn(ExpandedColumn):
+    def calcValue(self, row):
+        value = self.origCol.getValue(row)
+        if isinstance(value, (dict, list, tuple)):
+            return getitemdef(value, self.expr)
+
+    def literal_value(self, row):
+        value = self.getValue(row)
+        return _compact_json(value) if self.ibis_type.is_json() and value is not None else value
+
+    @property
+    def ibis_type(self):
+        return self.db_field.extract(self.sheet.query).type()
+
+    def get_ibis_col(self, query, typed=False):
+        value = _sort_value(query, self.db_field) if typed else self.db_field.extract(query)
+        return value.name(self.name)
+
+    def expand(self, rows):
+        return _expand_nested(self, rows)
+
+
+def _expanded_parents(column):
+    while isinstance(column, DuckDBExpandedColumn):
+        column = column.origCol
+        yield column
 
 
 class DuckDBSheet(IbisTableSheet):
@@ -202,12 +360,26 @@ class DuckDBSheet(IbisTableSheet):
         fmt = self.options.disp_rstatus_fmt
         self.options.disp_rstatus_fmt = fmt.replace("{sheet.nRows:9d} {sheet.rowtype}", "{sheet.db_page_status}")
 
+    def resetCols(self):
+        super().resetCols()
+        if self.initialCols:
+            mapping = dict(zip(self.initialCols, self.columns))
+            for original, cloned in mapping.items():
+                if isinstance(original, DuckDBExpandedColumn):
+                    cloned.origCol = mapping.get(original.origCol, original.origCol)
+
     def reloadColumns(self, expr, start=0):
         # The SQL page uses ordinary DuckDB tuples. In particular, a real
         # database column named __n__ is data here, not vdsql count metadata.
+        if self.initialCols:
+            return  # A duplicate of an existing sheet already has its column layout.
         for index, (name, dtype) in enumerate(expr.schema().items(), start=start):
             key = index - start + 1 if index - start < self.nKeys else 0
-            self.addColumn(IbisColumn(name, index, type=dtype_to_vdtype(dtype), keycol=key, ibis_name=name))
+            decoder = _json_converter(dtype, json.loads)
+            self.addColumn(DuckDBColumn(
+                name, index, type=dtype_to_vdtype(dtype), keycol=key, ibis_name=name,
+                decode_json=decoder, cache=decoder is not None,
+            ))
 
     def iterload(self):
         with self.con as con:
@@ -219,7 +391,7 @@ class DuckDBSheet(IbisTableSheet):
             order = self.db_order
             if order is None:
                 order = self._initial_order(relation, keys)
-            order = tuple((name, desc) for name, desc in order if name in relation.columns)
+            order = tuple((ref, desc) for ref, desc in order if _field_root(ref) in relation.columns)
             with _snapshot(con):
                 page = _read_page(con, relation, order, keys, None, self.db_size, 0)
                 total = self.db_total
@@ -292,19 +464,19 @@ class DuckDBSheet(IbisTableSheet):
             return ()
         return names
 
-    def _physical_name(self, column):
-        name = getattr(column, "ibis_name", None)
-        if name not in self.query.columns:
+    def _database_field(self, column):
+        ref = _field_ref(column)
+        if _field_root(ref) not in self.query.columns:
             vd.fail("Choose a database column")
-        return name
+        return ref
 
-    def _search_names(self, allcols):
+    def _search_columns(self, allcols):
         columns = self.visibleCols if allcols else (self.cursorCol,)
-        names = tuple(dict.fromkeys(getattr(column, "ibis_name", None) for column in columns))
-        names = tuple(name for name in names if name in self.query.columns)
-        if not names:
+        refs = tuple(dict.fromkeys(_field_ref(column) for column in columns))
+        refs = tuple(ref for ref in refs if _field_root(ref) in self.query.columns)
+        if not refs:
             vd.fail("No visible database columns to search")
-        return names
+        return refs
 
     def _pattern(self, pattern):
         if not pattern:
@@ -325,17 +497,17 @@ class DuckDBSheet(IbisTableSheet):
         columns = self.keyCols if use_keys else [self.cursorCol]
         if not columns:
             vd.fail("Set key columns with ! first")
-        names = [self._physical_name(column) for column in columns]
+        refs = [self._database_field(column) for column in columns]
         if mode == "edit":
             # VisiData's edit_ordering uses object identity for its column
             # arguments, so translate to this sheet's columns and back.
-            cols = {col.ibis_name: col for col in self.columns if hasattr(col, "ibis_name")}
-            existing = [(cols[name], rev) for name, rev in self.db_order if name in cols]
+            cols = {_field_ref(col): col for col in self.columns}
+            existing = [(cols[ref], rev) for ref, rev in self.db_order if ref in cols]
             edited = edit_ordering(existing, columns[0], desc)
-            order = tuple((col.ibis_name, rev) for col, rev in edited)
+            order = tuple((_field_ref(col), rev) for col, rev in edited)
         else:
-            order = tuple((name, rev) for name, rev in self.db_order if name not in names) if mode == "add" else ()
-            order += tuple((name, desc) for name in names)
+            order = tuple((ref, rev) for ref, rev in self.db_order if ref not in refs) if mode == "add" else ()
+            order += tuple((ref, desc) for ref in refs)
         return self._run(self._change_order, order, self.db_keys)
 
     def db_set_keys(self, text):
@@ -406,9 +578,9 @@ class DuckDBSheet(IbisTableSheet):
             self._publish_page(page, cursor)
         else:
             self.cursorRowIndex = cursor
-        name = search.columns[index]
+        ref = search.columns[index]
         for col_index, column in enumerate(self.availCols):
-            if getattr(column, "ibis_name", None) == name:
+            if _field_ref(column) == ref:
                 self.cursorVisibleColIndex = col_index
                 break
         self._db_search, self._db_hits = search, (position, backward, hits[1:])
@@ -417,7 +589,7 @@ class DuckDBSheet(IbisTableSheet):
 
     def db_search(self, pattern, allcols=False, backward=False):
         self._ready()
-        search = Search(self._search_names(allcols), self._pattern(pattern), backward)
+        search = Search(self._search_columns(allcols), self._pattern(pattern), backward)
         return self._run(self._search, search, self.db_offset + self.cursorRowIndex, backward)
 
     def db_search_next(self, reverse=False):
@@ -430,6 +602,28 @@ class DuckDBSheet(IbisTableSheet):
     def db_clear_search(self):
         self._ready()
         self._db_search, self._db_hits = None, None
+
+    def db_expand(self, depth, allcols=False):
+        self._ready()
+        columns = self.visibleCols if allcols else [self.cursorCol]
+        return self.expand_cols_deep(columns, depth=depth)
+
+    def db_contract(self, depth, allcols=False):
+        self._ready()
+        columns = self.visibleCols if allcols else [self.cursorCol]
+        parents = set()
+        for column in columns:
+            ancestors = list(_expanded_parents(column))
+            if ancestors:
+                level = min(depth, len(ancestors)) if depth > 0 else len(ancestors)
+                parents.add(ancestors[level - 1])
+        if not parents:
+            return
+        vd.addUndo(setattr, self, "columns", self.columns)
+        self.columns = [column for column in self.columns if parents.isdisjoint(_expanded_parents(column))]
+        for column in self.columns:
+            if column in parents:
+                column.hide(False)
 
     def _set_selection(self, con, selection, predicate=None):
         position = self.cursorRowIndex
@@ -471,31 +665,41 @@ class DuckDBSheet(IbisTableSheet):
 
     def db_regex_select(self, pattern, allcols=False, remove=False):
         self._ready()
-        names = self._search_names(allcols)
-        return self._select(_regex_predicate(self.query, names, self._pattern(pattern)), remove)
+        refs = self._search_columns(allcols)
+        return self._select(_regex_predicate(self.query, refs, self._pattern(pattern)), remove)
 
-    def _cell_equals(self, name, value):
-        column = self.query[name]
-        return column.identical_to(ibis.literal(value, type=column.type()))
+    def _cell_equals(self, ref, value):
+        column = ref.extract(self.query) if isinstance(ref, NestedField) else self.query[ref]
+        if column.type().is_json():
+            column = column.cast("string")
+            if isinstance(ref, NestedField) and value is None:
+                return column.isnull() | (column == "null")
+        predicate = column.identical_to(ibis.literal(value, type=column.type()))
+        return predicate
 
     def db_select_cell(self):
         self._ready()
         if self.cursorRow is None:
             vd.fail("No DuckDB row at cursor")
-        name = self._physical_name(self.cursorCol)
-        value = self.cursorRow[self.query.columns.index(name)]
-        return self._select(self._cell_equals(name, value))
+        column = self.cursorCol
+        ref = self._database_field(column)
+        return self._select(self._cell_equals(ref, column.literal_value(self.cursorRow)))
 
     def db_select_row(self, remove=False, toggle=False):
         self._ready()
         row = self.cursorRow
         if row is None:
             vd.fail("No DuckDB row at cursor")
-        keys = self.db_keys or tuple(self._physical_name(col) for col in self.keyCols)
-        if not keys:
+        columns = [self._db_root_column(name) for name in self.db_keys] if self.db_keys else self.keyCols
+        if not columns:
             vd.fail("Set a unique key with ! or db-set-key to select individual rows")
-        predicate = reduce(and_, [self._cell_equals(name, row[self.query.columns.index(name)]) for name in keys])
+        predicate = reduce(and_, [
+            self._cell_equals(self._database_field(column), column.literal_value(row)) for column in columns
+        ])
         return self._select(predicate, remove or (toggle and self.isSelected(row)))
+
+    def _db_root_column(self, name):
+        return next(col for col in self.columns if getattr(col, "ibis_name", None) == name)
 
     def db_select_all(self, mode):
         self._ready()
@@ -515,6 +719,7 @@ class DuckDBSheet(IbisTableSheet):
         result = copy(self)
         result.query = self._filtered_query()
         result.source = self
+        result.initialCols = tuple(self.columns)
         result.db_total = self._db_selected_count if self._db_selection is not None else self.db_total
         result.incrementName()
         result.options.db_page_size = self.options.db_page_size
@@ -636,6 +841,14 @@ def rawSql(sheet, statement):
 # Match the native longnames so menu actions, replay and existing key bindings
 # resolve to these commands only on the DuckDB data sheet.
 for binding, name, code, helptext in [
+    ("", "expand-col", "db_expand(1)", "expand the current DuckDB column one level"),
+    ("", "expand-cols", "db_expand(1, allcols=True)", "expand visible DuckDB columns one level"),
+    ("", "expand-col-depth", 'db_expand(int(input("expand depth=", value=0)))', "expand the current DuckDB column"),
+    ("", "expand-cols-depth", 'db_expand(int(input("expand depth=", value=0)), allcols=True)', "expand visible DuckDB columns"),
+    ("", "contract-col", "db_contract(1)", "collapse the current DuckDB column"),
+    ("", "contract-col-depth", 'db_contract(int(input("contract depth=", value=0)))', "collapse the current DuckDB column"),
+    ("", "contract-cols", "db_contract(1, allcols=True)", "collapse visible DuckDB columns"),
+    ("", "contract-cols-depth", 'db_contract(int(input("contract depth=", value=0)), allcols=True)', "collapse visible DuckDB columns"),
     ("", "sort-asc", "db_sort()", "sort the DuckDB result ascending"),
     ("", "sort-desc", "db_sort(True)", "sort the DuckDB result descending"),
     ("", "sort-asc-add", 'db_sort(mode="add")', "append ascending sort"),
