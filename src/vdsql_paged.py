@@ -3,13 +3,16 @@
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
-from functools import reduce
+from functools import cached_property, reduce
 import json
 from operator import and_, or_
 
 import ibis
 import sqlglot
+from ibis.backends.sql.compilers.duckdb import DuckDBCompiler
+from ibis.expr import datashape as ds
 from ibis.expr import datatypes as dt
+from ibis.expr import operations as ops
 from visidata import Path, UNLOADED, getitemdef, vd
 from visidata.apps.vdsql import IbisColumn, IbisTableIndexSheet, IbisTableSheet, dtype_to_vdtype
 from visidata.features.expand_cols import ExpandedColumn, _createExpandedColumns
@@ -53,6 +56,72 @@ class Search:
     columns: tuple[str | NestedField, ...]
     pattern: str
     backward: bool
+
+
+@dataclass(frozen=True)
+class SQLSearch:
+    condition: str
+    backward: bool
+
+
+def _sql_condition(text):
+    if not text.strip():
+        vd.fail("Enter a DuckDB WHERE expression")
+    # Parse as a value so the input can be a condition, but not a statement
+    # or a sequence of statements.
+    condition = sqlglot.parse_one(text, read="duckdb", into=sqlglot.exp.Condition)
+    if isinstance(condition, sqlglot.exp.Block):
+        vd.fail("Enter exactly one DuckDB WHERE expression")
+    if condition.find(sqlglot.exp.Columns):
+        vd.fail("DuckDB WHERE expression must produce one boolean value per row")
+    return condition.sql(dialect="duckdb")
+
+
+class DuckDBCondition(ops.Value):
+    fields: ops.Value[dt.Struct]
+    sql: str
+    shape = ds.columnar
+    dtype = dt.boolean
+
+
+class _ConditionCompiler(DuckDBCompiler):
+    def visit_DuckDBCondition(self, op, *, fields, sql):
+        exp = sqlglot.exp
+        expression = sqlglot.parse_one(sql, read="duckdb", into=exp.Condition)
+        columns = {item.name.casefold(): item.expression for item in fields.expressions}
+
+        def qualify(node):
+            if not isinstance(node, exp.Column):
+                return node
+            parts = node.parts
+            source_qualified = len(parts) > 1 and parts[0].name.casefold() == "source_rows"
+            if node.find_ancestor(exp.Query) and not source_qualified:
+                return node
+            if source_qualified:
+                parts = parts[1:]
+            value = columns.get(parts[0].name.casefold())
+            if value is None:
+                return node
+            value = value.copy()
+            for part in parts[1:]:
+                value = exp.Dot(this=value, expression=part.copy())
+            return value
+
+        return exp.Paren(this=expression.transform(qualify))
+
+
+def _where_expression(relation, condition):
+    fields = ibis.struct({name: relation[name] for name in relation.columns})
+    return DuckDBCondition(fields.op(), condition).to_expr()
+
+
+def _compile_sql(con, expression, *, pretty=False):
+    compiler = con.compiler
+    con.compiler = _ConditionCompiler()
+    try:
+        return con.compile(expression, limit=None, pretty=pretty)
+    finally:
+        con.compiler = compiler
 
 
 def _internal_name(columns, name):
@@ -136,39 +205,46 @@ def _read_page(con, relation, order, keys, selection, size, offset):
         name = _internal_name(relation.columns, "__vd_selected")
         query = relation.mutate(**{name: selection})
     query = _order_query(query, order, keys)
-    sql = con.compile(query.limit(size + 1, offset=offset), limit=None)
+    sql = _compile_sql(con, query.limit(size + 1, offset=offset))
     rows = con.raw_sql(sql).fetchall()
     return Page(rows[:size], size, offset, len(rows) > size)
 
 
 def _count(con, relation):
-    sql = con.compile(relation.count(), limit=None)
+    sql = _compile_sql(con, relation.count())
     return con.raw_sql(sql).fetchone()[0]
 
 
-def _matching_positions(con, ordered, search, origin, backward):
+def _matching_positions(con, ordered, pattern, origin, backward):
     # Rank the entire ordered relation BEFORE filtering. The positions point
     # into the original sheet and are also valid offsets for the page query.
-    aliases = tuple(f"__vd_search_{index}" for index in range(len(search.columns)))
-    projection = ordered.select(
-        _search_text(ordered, ref).name(alias) for alias, ref in zip(aliases, search.columns)
-    )
-    sql = con.compile(projection, limit=None)
-    rank = _quote("__vd_pos")
-    columns = ", ".join(_quote(alias) for alias in aliases)
-    tests = " ".join(
-        f"WHEN regexp_matches({_quote(alias)}, ?) THEN {index}"
-        for index, alias in enumerate(aliases)
-    )
+    if isinstance(pattern, SQLSearch):
+        match = _where_expression(ordered, pattern.condition).name("__vd_search")
+        sql = _compile_sql(con, ordered.select(match))
+        rank = _quote("__vd_pos")
+        tests = 'WHEN "__vd_search" THEN 0'
+        parameters = [origin]
+    else:
+        aliases = tuple(f"__vd_search_{index}" for index in range(len(pattern.columns)))
+        projection = ordered.select(
+            _search_text(ordered, ref).name(alias) for alias, ref in zip(aliases, pattern.columns)
+        )
+        sql = _compile_sql(con, projection)
+        rank = _quote("__vd_pos")
+        tests = " ".join(
+            f"WHEN regexp_matches({_quote(alias)}, ?) THEN {index}"
+            for index, alias in enumerate(aliases)
+        )
+        parameters = [pattern.pattern] * len(pattern.columns) + [origin]
     wrap = ">=" if backward else "<="
     direction = "DESC" if backward else "ASC"
     statement = f"""
         WITH ranked AS (
-            SELECT row_number() OVER () - 1 AS {rank}, {columns}
+            SELECT row_number() OVER () - 1 AS {rank}, *
             FROM ({sql}) AS source_rows
         ), matches AS (
             SELECT {rank}, CASE {tests} END AS hit
-            FROM ranked
+            FROM ranked AS source_rows
         )
         SELECT {rank}, hit
         FROM matches
@@ -176,7 +252,6 @@ def _matching_positions(con, ordered, search, origin, backward):
         ORDER BY ({rank} {wrap} ?) ASC, {rank} {direction}
         LIMIT {_HIT_CACHE_SIZE}
     """
-    parameters = [search.pattern] * len(search.columns) + [origin]
     return con.raw_sql(statement, parameters=parameters).fetchall()
 
 
@@ -284,6 +359,15 @@ def _expanded_parents(column):
         yield column
 
 
+_SQL_SIDEBARS = (
+    ("pending_sql", "SQL (pending)"),
+    ("base_sql", "SQL (base)"),
+    ("str_current_expr", "Ibis expr (current)"),
+    ("str_pending_expr", "Ibis expr (pending)"),
+    ("_column_sql", "Column SQL"),
+)
+
+
 class DuckDBSheet(IbisTableSheet):
     """A vdsql sheet whose query represents every row of the current result."""
 
@@ -296,6 +380,7 @@ class DuckDBSheet(IbisTableSheet):
     db_history = ()
     _db_selection = None
     _db_selected_count = 0
+    _db_sql_where = ()       # selection before each successful db-where
     _db_search = None
     _db_hits = None         # (last visited position, backward, remaining hits)
     _db_busy = False
@@ -310,9 +395,11 @@ class DuckDBSheet(IbisTableSheet):
         result.db_history = ()
         result._db_selection = None
         result._db_selected_count = 0
+        result._db_sql_where = ()
         result._db_search = None
         result._db_hits = None
         result._db_busy = False
+        result._invalidate_sql_sidebar()
         return result
 
     @property
@@ -344,12 +431,73 @@ class DuckDBSheet(IbisTableSheet):
 
     @property
     def pending_expr(self):
-        relation = self._filtered_query()
-        return _order_query(relation, self.db_order or (), self.db_keys or ())
+        return _order_query(self._filtered_query(), self.db_order or (), self.db_keys or ())
 
-    @property
+    @cached_property
+    def pending_sql(self):
+        return self.ibis_expr_to_sql(self.pending_expr)
+
+    @cached_property
     def base_sql(self):
         return self.ibis_expr_to_sql(_order_query(self.query, self.db_order or (), self.db_keys or ()))
+
+    def _invalidate_sql_sidebar(self):
+        self.__dict__.pop("pending_sql", None)
+        self.__dict__.pop("base_sql", None)
+        self.__dict__.pop("_db_column_sql", None)
+        self.__dict__.pop("_db_sidebar_panels", None)
+
+    @property
+    def help_sidebars(self):
+        base = super(IbisTableSheet, self).help_sidebars
+        if self.query is None:
+            return base
+        sidebar = self.options.disp_ibis_sidebar
+        if not sidebar:
+            return base
+        cached = self.__dict__.get("_db_sidebar_panels")
+        if cached is not None and cached[0] == sidebar:
+            return cached[1] + base
+        preferred = {
+            "curcol_sql": "_column_sql",
+            "ibis_current_expr": "str_current_expr",
+            "pending_expr": "str_pending_expr",
+        }.get(sidebar, sidebar)
+        choices = sorted(_SQL_SIDEBARS, key=lambda panel: panel[0] != preferred)
+        sql_panels = [lambda a=attr, t=title: (str(getattr(self, a) or ""), t)
+                      for attr, title in choices]
+        self._db_sidebar_panels = (sidebar, sql_panels)
+        return sql_panels + base
+
+    def ibis_expr_to_sql(self, expr, fragment=False):
+        # The native vdsql implementation in 3.3 uses the old Ibis compiler.
+        with self.con as con:
+            return _compile_sql(con, expr, pretty=True)
+
+    @property
+    def _column_sql(self):
+        column = self.cursorCol
+        cached = self.__dict__.get("_db_column_sql")
+        if cached is not None and cached[0] is column:
+            return cached[1]
+        sql = self.curcol_sql
+        self._db_column_sql = (column, sql)
+        return sql
+
+    @property
+    def curcol_sql(self):
+        if self.query is None:
+            return None
+        ref = _field_ref(self.cursorCol)
+        if _field_root(ref) in self.query.columns:
+            value = ref.extract(self.query) if isinstance(ref, NestedField) else self.query[ref]
+            return self.ibis_expr_to_sql(value, fragment=True)
+
+    def choose_sidebar(self):
+        choices = [{"key": attr, "value": title} for attr, title in _SQL_SIDEBARS]
+        choice = vd.chooseOne(choices)
+        if choice:
+            self.options.disp_ibis_sidebar = choice
 
     def _filtered_query(self):
         if self._db_selection is None:
@@ -400,7 +548,9 @@ class DuckDBSheet(IbisTableSheet):
         self.query, self.db_order, self.db_keys = relation, order, keys
         self.db_total = total
         self._db_selection, self._db_selected_count = None, 0
+        self._db_sql_where = ()
         self._db_hits = None
+        self._invalidate_sql_sidebar()
         self.reloadColumns(relation)
         self._set_page_info(page)
         yield from page.rows
@@ -415,14 +565,14 @@ class DuckDBSheet(IbisTableSheet):
         if self.loading or self.rows is UNLOADED or self._db_busy:
             vd.fail("DuckDB query already running on this sheet")
 
-    def _run(self, action, *args):
+    def _run(self, action, *args, **kwargs):
         self._ready()
         self._db_busy = True
 
         def run_query():
             try:
                 with self.con as con:
-                    return action(con, *args)
+                    return action(con, *args, **kwargs)
             finally:
                 self._db_busy = False
 
@@ -439,14 +589,14 @@ class DuckDBSheet(IbisTableSheet):
         if not page.has_next and (page.rows or not page.offset):
             self.db_total = page.offset + len(page.rows)
 
-    def _publish_page(self, page, cursor=0):
+    def _publish_page(self, page, cursor=0, top=0):
         self._set_page_info(page)
         self.rows = page.rows
         self._selectedRows = {
             self.rowid(row): row for row in self.rows if self._db_selection is not None and row[-1]
         }
         self.cursorRowIndex = min(max(cursor, 0), max(0, self.nRows - 1))
-        self.topRowIndex = 0
+        self.topRowIndex = min(top, self.cursorRowIndex)
         self.recalc()
 
     def db_status(self):
@@ -490,6 +640,7 @@ class DuckDBSheet(IbisTableSheet):
         page = _read_page(con, self.query, order, keys, self._db_selection, self.db_size, 0)
         self.db_order, self.db_keys = order, keys
         self._db_hits = None
+        self._invalidate_sql_sidebar()
         self._publish_page(page)
 
     def db_sort(self, desc=False, mode="replace", use_keys=False):
@@ -544,12 +695,6 @@ class DuckDBSheet(IbisTableSheet):
     def db_edge(self, last=False):
         return self._run(self._page, 0, self.db_size, last, last)
 
-    def db_move(self, step):
-        if 0 <= self.cursorRowIndex + step < self.nRows:
-            self.cursorDown(step)
-        elif not self.loading and not self._db_busy and self.rows is not UNLOADED:
-            return self.db_page(step)
-
     def _search(self, con, search, origin, backward):
         cached = self._db_hits if search == self._db_search else None
         with _snapshot(con):
@@ -578,11 +723,12 @@ class DuckDBSheet(IbisTableSheet):
             self._publish_page(page, cursor)
         else:
             self.cursorRowIndex = cursor
-        ref = search.columns[index]
-        for col_index, column in enumerate(self.availCols):
-            if _field_ref(column) == ref:
-                self.cursorVisibleColIndex = col_index
-                break
+        if isinstance(search, Search):
+            ref = search.columns[index]
+            for col_index, column in enumerate(self.availCols):
+                if _field_ref(column) == ref:
+                    self.cursorVisibleColIndex = col_index
+                    break
         self._db_search, self._db_hits = search, (position, backward, hits[1:])
         if (position >= origin if backward else position <= origin):
             vd.status("DuckDB search wrapped")
@@ -592,11 +738,15 @@ class DuckDBSheet(IbisTableSheet):
         search = Search(self._search_columns(allcols), self._pattern(pattern), backward)
         return self._run(self._search, search, self.db_offset + self.cursorRowIndex, backward)
 
+    def db_sql_search(self, condition, backward=False):
+        search = SQLSearch(_sql_condition(condition), backward)
+        return self._run(self._search, search, self.db_offset + self.cursorRowIndex, backward)
+
     def db_search_next(self, reverse=False):
         self._ready()
         search = self._db_search
         if search is None:
-            vd.fail("Start a DuckDB search with / or g/ first")
+            vd.fail("Start a DuckDB search with /, g/ or db-search first")
         return self._run(self._search, search, self.db_offset + self.cursorRowIndex, search.backward != reverse)
 
     def db_clear_search(self):
@@ -625,8 +775,7 @@ class DuckDBSheet(IbisTableSheet):
             if column in parents:
                 column.hide(False)
 
-    def _set_selection(self, con, selection, predicate=None):
-        position = self.cursorRowIndex
+    def _set_selection(self, con, selection, predicate=None, *, sql_history=None):
         relation = self.query
         with _snapshot(con):
             count = 0
@@ -639,28 +788,33 @@ class DuckDBSheet(IbisTableSheet):
                         selected=selection.cast("int64").sum().fill_null(0),
                         matching=predicate.cast("int64").sum().fill_null(0),
                     )
-                    count, matches = con.raw_sql(con.compile(counts, limit=None)).fetchone()
+                    count, matches = con.raw_sql(_compile_sql(con, counts)).fetchone()
             page = _read_page(
                 con, relation, self.db_order, self.db_keys, selection, self.db_loaded_size, self.db_offset
             )
+        if sql_history is not None:
+            self._db_sql_where = sql_history
         self._db_selection, self._db_selected_count = selection, count
-        self._publish_page(page, position)
+        self._invalidate_sql_sidebar()
+        self._publish_page(page, self.cursorRowIndex, top=self.topRowIndex)
         suffix = f" | {matches:,} match this filter" if matches is not None and matches != count else ""
         vd.status(f"{count:,} DuckDB rows selected{suffix}")
+
+    def _next_selection(self, previous, predicate, remove=False):
+        if remove:
+            return previous & ~predicate
+        if previous is None or self.options.bulk_select_clear:
+            return predicate
+        return previous | predicate
 
     def _select(self, predicate, remove=False):
         self._ready()
         predicate = predicate.fill_null(False)
         previous = self._db_selection
-        if remove:
-            if previous is None:
-                vd.status("0 DuckDB rows selected")
-                return
-            selection = previous & ~predicate
-        elif previous is None or self.options.bulk_select_clear:
-            selection = predicate
-        else:
-            selection = previous | predicate
+        if remove and previous is None:
+            vd.status("0 DuckDB rows selected")
+            return
+        selection = self._next_selection(previous, predicate, remove)
         return self._run(self._set_selection, selection, predicate)
 
     def db_regex_select(self, pattern, allcols=False, remove=False):
@@ -708,16 +862,25 @@ class DuckDBSheet(IbisTableSheet):
             selection = ibis.literal(True)
             if mode == "toggle" and self._db_selection is not None:
                 selection = ~self._db_selection
-        return self._run(self._set_selection, selection)
+        return self._run(self._set_selection, selection, sql_history=() if mode == "clear" else None)
 
     def db_select_expr(self, expression, remove=False):
         self._ready()
         return self._select(self.evalIbisExpr(expression), remove)
 
+    def _selected_query(self):
+        relation = self._filtered_query()
+        if relation is self.query:
+            return relation
+        # Compile to ordinary SQL for downstream vdsql commands that use the native Ibis
+        # compiler when opening another sheet or computing aggregates.
+        with self.con as con:
+            return con.sql(_compile_sql(con, relation), schema=relation.schema())
+
     def dup_selected(self):
         self._ready()
         result = copy(self)
-        result.query = self._filtered_query()
+        result.query = self._selected_query()
         result.source = self
         result.initialCols = tuple(self.columns)
         result.db_total = self._db_selected_count if self._db_selection is not None else self.db_total
@@ -735,7 +898,10 @@ class DuckDBSheet(IbisTableSheet):
             result.options.db_page_size = limit
             return result
         # The native explicit "no limit" command remains a separate sheet.
-        native = IbisTableSheet(result.name, source=self, query=self.pending_expr,
+        with self.con as con:
+            sql = _compile_sql(con, self.pending_expr)
+            query = con.sql(sql, schema=self.query.schema())
+        native = IbisTableSheet(result.name, source=self, query=query,
                                 ibis_conpool=self.ibis_conpool, ibis_source=self.ibis_source)
         native.options.ibis_limit = 0
         native.options.sql_always_count = False
@@ -747,22 +913,44 @@ class DuckDBSheet(IbisTableSheet):
             page = _read_page(con, relation, self.db_order, self.db_keys, None, self.db_size, 0)
         self.query, self.db_history, self.db_total = relation, history, total
         self._db_selection, self._db_selected_count = None, 0
+        self._db_sql_where = ()
         self._db_hits = None
+        self._invalidate_sql_sidebar()
         self._publish_page(page)
         self.db_status()
 
-    def _where(self, con, predicate):
-        sql = con.compile(self.query, limit=None)
-        filtered = con.sql(f"SELECT * FROM ({sql}) AS source_rows WHERE ({predicate})", schema=self.query.schema())
-        self._change_filter(con, filtered, self.db_history + (self.query,))
+    def _where(self, con, condition):
+        match = _where_expression(self.query, condition).fill_null(False)
+        previous = self._db_selection
+        if previous is None:
+            selection = match
+        else:
+            selection = previous & match
+        history = self._db_sql_where + (previous,)
+        self._set_selection(con, selection, sql_history=history)
 
     def db_where(self, predicate):
-        if not predicate.strip():
-            vd.fail("Enter a DuckDB WHERE expression")
-        return self._run(self._where, predicate)
+        return self._run(self._where, _sql_condition(predicate))
+
+    def _restore_sql_selection(self, con, reset=False):
+        selection = self._db_sql_where[0 if reset else -1]
+        history = () if reset else self._db_sql_where[:-1]
+        self._set_selection(con, selection, sql_history=history)
+
+    def _filter(self, con, condition):
+        source = _compile_sql(con, self.query)
+        sql = f"SELECT * FROM ({source}) AS source_rows WHERE ({condition})"
+        filtered = con.sql(sql, schema=self.query.schema())
+        self._change_filter(con, filtered, self.db_history + (self.query,))
+
+    def db_filter(self, predicate):
+        return self._run(self._filter, _sql_condition(predicate))
 
     def db_undo_filter(self, reset=False):
         self._ready()
+        if self._db_sql_where:
+            if not reset or not self.db_history:
+                return self._run(self._restore_sql_selection, reset)
         if not self.db_history:
             vd.status("No DuckDB WHERE filters to undo")
             return
@@ -783,6 +971,7 @@ class DuckDBSheet(IbisTableSheet):
                 page = _read_page(con, self.query, self.db_order, self.db_keys, self._db_selection, size, 0)
         self.db_total, self._db_selected_count = total, selected
         self._db_hits = None
+        self._invalidate_sql_sidebar()
         self._publish_page(page)
 
     def db_reload(self):
@@ -878,20 +1067,23 @@ for binding, name, code, helptext in [
     ("", "stoggle-rows", 'db_select_all("toggle")', "invert DuckDB selection"),
     ("", "select-expr", 'db_select_expr(inputExpr("Select by Ibis expression: "))', "select by Ibis expression"),
     ("", "unselect-expr", 'db_select_expr(inputExpr("Unselect by Ibis expression: "), remove=True)', "deselect by Ibis expression"),
-    ("", "go-up", "db_move(-1)", "go up across page boundaries"),
-    ("", "go-down", "db_move(1)", "go down across page boundaries"),
     ("", "go-top", "db_edge()", "go to the first DuckDB row"),
     ("", "go-bottom", "db_edge(True)", "go to the last DuckDB row"),
-    ("zCtrl+N", "db-next-page", "db_page(1)", "load the next DuckDB page"),
-    ("zCtrl+P", "db-prev-page", "db_page(-1)", "load the previous DuckDB page"),
+    ("Ctrl+N", "db-next-page", "db_page(1)", "load the next DuckDB page"),
+    ("Ctrl+P", "db-prev-page", "db_page(-1)", "load the previous DuckDB page"),
     ("", "reload-sheet", "db_reload()", "refresh the current DuckDB page"),
     ("", "db-browse", "db_status()", "show DuckDB browser status"),
     ("", "db-status", "db_status()", "show loaded interval and known counts"),
     ("", "db-count", "db_count()", "count all rows in the current DuckDB result"),
     ("", "db-set-key", 'db_set_keys(input("Unique columns, comma-separated: "))', "set sort tie-break columns"),
-    ("", "db-where", 'db_where(input("DuckDB WHERE expression: "))', "apply and count a SQL filter"),
+    ("", "db-where", 'db_where(input("DuckDB WHERE selection: "))', "select and count rows matching a SQL condition"),
+    ("", "db-search", 'db_sql_search(input("DuckDB WHERE search: "))', "go to the next row matching a SQL condition"),
+    ("", "db-filter", 'db_filter(input("DuckDB WHERE expression: "))', "apply and count an in-place SQL filter"),
     ("", "db-undo-filter", "db_undo_filter()", "undo the last DuckDB WHERE filter"),
     ("", "db-reset", "db_undo_filter(reset=True)", "remove this sheet's DuckDB WHERE filters"),
     ("", "db-clear-search", "db_clear_search()", "clear the last search"),
 ]:
     DuckDBSheet.addCommand(binding, name, code, helptext)
+
+DuckDBSheet.bindkey("zCtrl+N", "db-next-page")
+DuckDBSheet.bindkey("zCtrl+P", "db-prev-page")
